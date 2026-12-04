@@ -1,0 +1,13 @@
+services:
+  eirprint-web:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      EIRPRINT_SERVER: "192.168.210.50"
+      EIRPRINT_QUEUE: "Vstupni_tiskarna"
+      EIRPRINT_DOMAIN: "SPSUL"
+      EIRPRINT_CONVERT_PDF_TO_PS: "true"
+      # Optional: set an API key to require X-API-Key on POST /api/print
+      # EIRPRINT_API_KEY: "change-me"
+    restart: unless-stopped

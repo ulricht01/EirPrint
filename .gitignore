@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+build/
+*.xcodeproj
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.cred
+*.log

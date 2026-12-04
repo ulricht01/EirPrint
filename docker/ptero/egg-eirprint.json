@@ -1,0 +1,92 @@
+{
+  "_comment": "DO NOT EDIT: FILE GENERATED FOR PTERODACTYL PANEL",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-12-04T15:14:00+01:00",
+  "name": "EirPrint Web Bridge",
+  "author": "eirprint@local",
+  "description": "Web UI and REST API bridge that converts PDFs to PostScript and prints to an on-premise Windows / uniFLOW SMB queue.",
+  "features": null,
+  "docker_images": {
+    "Python 3.12 + SMB/Poppler": "python:3.12-slim"
+  },
+  "file_denylist": [],
+  "startup": "bash /home/container/docker/start.sh",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\": \"Uvicorn running on\"}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\napt-get update && apt-get install -y git smbclient poppler-utils\nmkdir -p /mnt/server\ncd /mnt/server\nif [ -n \"${GIT_REPO}\" ]; then\n  git clone \"${GIT_REPO}\" .\nfi\n",
+      "container": "python:3.12-slim",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "name": "Git Repository URL",
+      "description": "HTTPS URL of your EirPrint GitHub repository.",
+      "env_variable": "GIT_REPO",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Print Server Host / IP",
+      "description": "On-premise Windows / uniFLOW print server IP or hostname.",
+      "env_variable": "EIRPRINT_SERVER",
+      "default_value": "192.168.210.50",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Printer Share / Queue Name",
+      "description": "SMB printer share name.",
+      "env_variable": "EIRPRINT_QUEUE",
+      "default_value": "Vstupni_tiskarna",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Windows Domain",
+      "description": "Default Windows NetBIOS domain.",
+      "env_variable": "EIRPRINT_DOMAIN",
+      "default_value": "SPSUL",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Convert PDF to PostScript",
+      "description": "Convert uploaded PDFs to PostScript via pdftops before sending.",
+      "env_variable": "EIRPRINT_CONVERT_PDF_TO_PS",
+      "default_value": "true",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string",
+      "field_type": "text"
+    },
+    {
+      "name": "API Key (Optional)",
+      "description": "Optional X-API-Key required on POST /api/print.",
+      "env_variable": "EIRPRINT_API_KEY",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    }
+  ]
+}
