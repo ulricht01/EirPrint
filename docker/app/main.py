@@ -1,11 +1,15 @@
 import os
 import subprocess
 import tempfile
+import threading
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 DEFAULT_SERVER = os.getenv("EIRPRINT_SERVER", "192.168.210.50")
 DEFAULT_QUEUE = os.getenv("EIRPRINT_QUEUE", "Vstupni_tiskarna")
@@ -13,7 +17,83 @@ DEFAULT_DOMAIN = os.getenv("EIRPRINT_DOMAIN", "SPSUL")
 DEFAULT_CONVERT_PS = os.getenv("EIRPRINT_CONVERT_PDF_TO_PS", "true").lower() in ("1", "true", "yes")
 API_KEY = os.getenv("EIRPRINT_API_KEY", "").strip()
 
-app = FastAPI(title="EirPrint Bridge API", version="1.0.0")
+RATE_LIMIT_MAX = int(os.getenv("EIRPRINT_RATE_LIMIT_MAX", "10"))
+RATE_LIMIT_WINDOW = int(os.getenv("EIRPRINT_RATE_LIMIT_WINDOW", "60"))
+AUTH_MAX_FAILS = int(os.getenv("EIRPRINT_AUTH_MAX_FAILS", "3"))
+AUTH_FAIL_WINDOW = int(os.getenv("EIRPRINT_AUTH_FAIL_WINDOW", "300"))
+MAX_UPLOAD_BYTES = int(os.getenv("EIRPRINT_MAX_UPLOAD_MB", "25")) * 1024 * 1024
+TRUST_PROXY = os.getenv("EIRPRINT_TRUST_PROXY", "true").lower() in ("1", "true", "yes")
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+app = FastAPI(title="SPŠUL EirPrint", version="1.1.0")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class SlidingWindowLimiter:
+    """Thread-safe in-memory sliding window rate & failed-auth limiter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check_and_record(self, key: str, max_hits: int, window_sec: int) -> int:
+        """Records a hit if under `max_hits`; returns 0 if allowed, or retry-after seconds if blocked."""
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= max_hits:
+                retry_after = max(1, int(q[0] + window_sec - now) + 1)
+                return retry_after
+            q.append(now)
+            return 0
+
+    def is_blocked(self, key: str, max_hits: int, window_sec: int) -> int:
+        """Checks whether `key` has reached `max_hits` without recording a new hit."""
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= max_hits:
+                return max(1, int(q[0] + window_sec - now) + 1)
+            return 0
+
+    def record(self, key: str, window_sec: int) -> None:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(now)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+
+ip_limiter = SlidingWindowLimiter()
+auth_fail_limiter = SlidingWindowLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    if TRUST_PROXY:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+        xri = request.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+    return request.client.host if request.client else "unknown"
 
 
 def _safe_smb_component(value: str, field: str) -> str:
@@ -35,6 +115,20 @@ def _convert_pdf_to_ps(pdf_path: Path, ps_path: Path) -> None:
         raise HTTPException(status_code=500, detail=f"PDF-to-PostScript conversion failed: {detail}")
 
 
+def _is_auth_error(msg: str) -> bool:
+    upper = msg.upper()
+    return any(
+        token in upper
+        for token in (
+            "NT_STATUS_LOGON_FAILURE",
+            "NT_STATUS_WRONG_PASSWORD",
+            "NT_STATUS_ACCOUNT_LOCKED_OUT",
+            "NT_STATUS_NO_SUCH_USER",
+            "LOGON_FAILURE",
+        )
+    )
+
+
 def _send_via_smb(
     server: str,
     queue: str,
@@ -43,7 +137,6 @@ def _send_via_smb(
     password: str,
     job_path: Path,
 ) -> None:
-    # Use a 0600 Samba auth file so credentials never appear in process arguments.
     with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as auth_file:
         auth_path = Path(auth_file.name)
         auth_file.write(f"username = {username}\n")
@@ -62,6 +155,10 @@ def _send_via_smb(
         )
         if proc.returncode != 0:
             msg = (proc.stderr or proc.stdout or f"smbclient exited with {proc.returncode}").strip()
+            if _is_auth_error(msg):
+                auth_key = f"{domain.lower()}\\{username.lower()}"
+                auth_fail_limiter.record(auth_key, AUTH_FAIL_WINDOW)
+                raise HTTPException(status_code=401, detail=f"Domain authentication failed: {msg}")
             raise HTTPException(status_code=502, detail=f"SMB print failed: {msg}")
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="SMB print timed out after 25s.")
@@ -76,6 +173,7 @@ def health() -> dict[str, str]:
 
 @app.post("/api/print")
 async def print_document(
+    request: Request,
     file: UploadFile = File(...),
     username: str = Form(...),
     password: str = Form(...),
@@ -85,6 +183,15 @@ async def print_document(
     convert_to_ps: bool = Form(DEFAULT_CONVERT_PS),
     x_api_key: Optional[str] = Header(default=None),
 ) -> dict[str, object]:
+    client_ip = _client_ip(request)
+    ip_retry = ip_limiter.check_and_record(client_ip, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW)
+    if ip_retry > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded. Try again in {ip_retry}s.",
+            headers={"Retry-After": str(ip_retry)},
+        )
+
     if API_KEY and x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
 
@@ -95,9 +202,23 @@ async def print_document(
     if not clean_user or not password:
         raise HTTPException(status_code=400, detail="Username and password are required.")
 
+    auth_key = f"{clean_domain.lower()}\\{clean_user.lower()}"
+    auth_retry = auth_fail_limiter.is_blocked(auth_key, AUTH_MAX_FAILS, AUTH_FAIL_WINDOW)
+    if auth_retry > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed logins for this account (AD lockout protection). Try again in {auth_retry}s.",
+            headers={"Retry-After": str(auth_retry)},
+        )
+
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds maximum size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
@@ -122,6 +243,7 @@ async def print_document(
             job_path=out_path,
         )
 
+        auth_fail_limiter.reset(auth_key)
         sent_bytes = out_path.stat().st_size
 
     display_user = f"{clean_domain}\\{clean_user}" if clean_domain else clean_user
@@ -139,65 +261,248 @@ async def print_document(
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="cs">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EirPrint Web Bridge</title>
+  <title>EirPrint · SPŠUL Tisková brána</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/tokens.css" />
+  <link rel="stylesheet" href="/static/base.css" />
   <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f7fa; margin: 0; padding: 32px 16px; color: #1f2937; }}
-    .card {{ max-width: 560px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 24px; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }}
-    h1 {{ margin: 0 0 4px; font-size: 22px; }}
-    p.sub {{ margin: 0 0 20px; color: #6b7280; font-size: 14px; }}
-    label {{ display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }}
-    input[type=text], input[type=password], input[type=file] {{ width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; }}
-    .row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
-    .check {{ display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; }}
-    button {{ margin-top: 18px; width: 100%; padding: 11px; background: #2563eb; color: #fff; border: 0; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }}
-    button:disabled {{ opacity: 0.6; cursor: wait; }}
-    #status {{ margin-top: 16px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; }}
-    .ok {{ background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }}
-    .err {{ background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }}
+    .topbar {{
+      border-bottom: 1px solid var(--color-line);
+      background: var(--color-surface);
+    }}
+    .topbar-inner {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-block: 12px;
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+    }}
+    .brand img {{
+      height: 36px;
+      width: auto;
+      display: block;
+    }}
+    .brand-title {{
+      font-weight: 600;
+      font-size: 17px;
+      color: var(--color-ink);
+      line-height: 1.2;
+    }}
+    .brand-sub {{
+      font-size: 12px;
+      color: var(--color-muted);
+    }}
+    .theme-btn {{
+      background: var(--color-neutral-tint);
+      color: var(--color-ink);
+      border: 1px solid var(--color-line);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }}
+    .theme-btn:hover {{
+      border-color: var(--color-accent);
+    }}
+    .card {{
+      max-width: 600px;
+      margin: 0 auto;
+      background: var(--color-surface);
+      border: 1px solid var(--color-line);
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }}
+    .card-header {{
+      margin-bottom: 18px;
+    }}
+    .card-header h1 {{
+      font-size: 1.5rem;
+      margin: 0 0 6px;
+    }}
+    .card-header p {{
+      margin: 0;
+      color: var(--color-muted);
+      font-size: 14px;
+    }}
+    label.field-label {{
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--color-ink);
+      margin: 14px 0 5px;
+    }}
+    input[type=text],
+    input[type=password],
+    input[type=file] {{
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      background: var(--color-canvas);
+      color: var(--color-ink);
+      border: 1px solid var(--color-line);
+      border-radius: 8px;
+      transition: border-color 150ms var(--ease-out);
+    }}
+    input[type=text]:focus,
+    input[type=password]:focus,
+    input[type=file]:focus {{
+      border-color: var(--color-accent);
+      outline: none;
+    }}
+    .row {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }}
+    @media (max-width: 520px) {{
+      .row {{ grid-template-columns: 1fr; }}
+    }}
+    .check {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 16px;
+      font-size: 14px;
+      color: var(--color-body);
+      cursor: pointer;
+    }}
+    .check input {{
+      accent-color: var(--color-accent);
+      width: 16px;
+      height: 16px;
+    }}
+    .btn-primary {{
+      margin-top: 20px;
+      width: 100%;
+      padding: 11px 16px;
+      background: var(--color-accent);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 150ms var(--ease-out);
+    }}
+    .btn-primary:hover {{
+      background: var(--color-accent-hover);
+    }}
+    .btn-primary:disabled {{
+      opacity: 0.6;
+      cursor: wait;
+    }}
+    #status {{
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      display: none;
+    }}
+    .ok {{
+      background: var(--color-uspech-tint);
+      color: var(--color-uspech);
+      border: 1px solid var(--color-uspech);
+    }}
+    .err {{
+      background: var(--color-chyba-tint);
+      color: var(--color-chyba);
+      border: 1px solid var(--color-chyba);
+    }}
+    .meta-note {{
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--color-faint);
+      text-align: center;
+    }}
   </style>
+  <script>
+    if (localStorage.getItem('spsul-theme') === 'dark') {{
+      document.documentElement.classList.add('dark');
+    }}
+  </script>
 </head>
 <body>
-  <div class="card">
-    <h1>EirPrint Web Bridge</h1>
-    <p class="sub">Submit PDF or PostScript jobs to your on-premise Windows / uniFLOW SMB queue.</p>
-    <form id="printForm">
-      <div class="row">
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand">
+        <img src="/static/spsul-logo.webp" alt="SPŠUL" class="ui-logo" />
         <div>
-          <label>Domain</label>
-          <input type="text" name="domain" value="{DEFAULT_DOMAIN}" />
-        </div>
-        <div>
-          <label>Username</label>
-          <input type="text" name="username" placeholder="tomasulrich" required />
+          <div class="brand-title">EirPrint</div>
+          <div class="brand-sub">Školní tisková brána · uniFLOW SMB</div>
         </div>
       </div>
-      <label>Domain Password</label>
-      <input type="password" name="password" required />
-      <div class="row">
-        <div>
-          <label>Print Server</label>
-          <input type="text" name="server" value="{DEFAULT_SERVER}" required />
-        </div>
-        <div>
-          <label>Queue / Share</label>
-          <input type="text" name="queue" value="{DEFAULT_QUEUE}" required />
-        </div>
+      <button type="button" class="theme-btn" id="themeToggle">Tmavý režim</button>
+    </div>
+  </header>
+
+  <main class="obsah">
+    <div class="card">
+      <div class="card-header">
+        <h1>Odeslat dokument k tisku</h1>
+        <p>Přihlaste se svým školním doménovým účtem ({DEFAULT_DOMAIN}). Dokument se zařadí do vaší fronty uniFLOW.</p>
       </div>
-      <label>Document (PDF or PostScript)</label>
-      <input type="file" name="file" accept=".pdf,.ps,application/pdf,application/postscript" required />
-      <label class="check">
-        <input type="checkbox" name="convert_to_ps" value="true" checked />
-        Convert PDF to PostScript (recommended for uniFLOW / PostScript printers)
-      </label>
-      <button type="submit" id="submitBtn">Print Document</button>
-    </form>
-    <div id="status"></div>
-  </div>
+      <form id="printForm">
+        <div class="row">
+          <div>
+            <label class="field-label">Doména</label>
+            <input type="text" name="domain" value="{DEFAULT_DOMAIN}" />
+          </div>
+          <div>
+            <label class="field-label">Uživatelské jméno</label>
+            <input type="text" name="username" placeholder="tomasulrich" autocomplete="username" required />
+          </div>
+        </div>
+        <label class="field-label">Doménové heslo</label>
+        <input type="password" name="password" autocomplete="current-password" required />
+        <div class="row">
+          <div>
+            <label class="field-label">Tiskový server</label>
+            <input type="text" name="server" value="{DEFAULT_SERVER}" required />
+          </div>
+          <div>
+            <label class="field-label">Fronta / Sdílení</label>
+            <input type="text" name="queue" value="{DEFAULT_QUEUE}" required />
+          </div>
+        </div>
+        <label class="field-label">Soubor (PDF nebo PostScript, max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)</label>
+        <input type="file" name="file" accept=".pdf,.ps,application/pdf,application/postscript" required />
+        <label class="check">
+          <input type="checkbox" name="convert_to_ps" value="true" checked />
+          Převést PDF na PostScript (doporučeno pro uniFLOW)
+        </label>
+        <button type="submit" class="btn-primary" id="submitBtn">Odeslat do tiskárny</button>
+      </form>
+      <div id="status"></div>
+      <div class="meta-note">Limit požadavků: {RATE_LIMIT_MAX} / {RATE_LIMIT_WINDOW}s · Ochrana proti uzamčení účtu AD aktivní</div>
+    </div>
+  </main>
+
   <script>
+    const toggle = document.getElementById('themeToggle');
+    const syncLabel = () => {{
+      toggle.textContent = document.documentElement.classList.contains('dark') ? 'Světlý režim' : 'Tmavý režim';
+    }};
+    syncLabel();
+    toggle.addEventListener('click', () => {{
+      const isDark = document.documentElement.classList.toggle('dark');
+      localStorage.setItem('spsul-theme', isDark ? 'dark' : 'light');
+      syncLabel();
+    }});
+
     const form = document.getElementById('printForm');
     const statusEl = document.getElementById('status');
     const btn = document.getElementById('submitBtn');
@@ -213,10 +518,10 @@ def index() -> str:
         statusEl.style.display = 'block';
         if (res.ok) {{
           statusEl.className = 'ok';
-          statusEl.textContent = `Sent ${{data.filename}} (${{data.format}}, ${{data.bytes}} bytes) to ${{data.server}}/${{data.queue}} as ${{data.user}}.`;
+          statusEl.textContent = `Odesláno: ${{data.filename}} (${{data.format}}, ${{data.bytes}} B) na ${{data.server}}/${{data.queue}} jako ${{data.user}}.`;
         }} else {{
           statusEl.className = 'err';
-          statusEl.textContent = data.detail || 'Print failed.';
+          statusEl.textContent = data.detail || 'Odeslání se nezdařilo.';
         }}
       }} catch (err) {{
         statusEl.style.display = 'block';
