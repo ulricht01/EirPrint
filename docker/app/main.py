@@ -263,7 +263,8 @@ async def print_document(
 
 
 @app.get("/", response_class=HTMLResponse)
-def index() -> str:
+def index(username: str = "") -> str:
+    prefill_user = username.strip().split("@", 1)[0].strip() if "@" in username else username.strip()
     if len(SERVERS_LIST) > 1:
         server_options = "\n".join(
             f'<option value="{html.escape(s)}"{" selected" if s == DEFAULT_SERVER else ""}>{html.escape(s)}</option>'
@@ -555,7 +556,7 @@ def index() -> str:
       <form id="printForm">
         <input type="hidden" name="domain" value="{html.escape(DEFAULT_DOMAIN)}" />
         <label class="field-label" for="usernameInput">Uživatelské jméno</label>
-        <input id="usernameInput" type="text" name="username" placeholder="jmenoprijmeni" autocomplete="username" required />
+        <input id="usernameInput" type="text" name="username" value="{html.escape(prefill_user)}" placeholder="jmenoprijmeni" autocomplete="username" required />
 
         <label class="field-label" for="passwordInput">Heslo</label>
         <input id="passwordInput" type="password" name="password" autocomplete="current-password" required />
@@ -572,10 +573,7 @@ def index() -> str:
           <span class="file-btn">Vybrat soubor</span>
         </div>
 
-        <label class="check">
-          <input type="checkbox" name="convert_to_ps" value="true" checked />
-          Převést PDF na PostScript (doporučeno pro uniFLOW)
-        </label>
+        <input type="hidden" name="convert_to_ps" value="true" />
         <button type="submit" class="btn-primary" id="submitBtn">Odeslat do tiskárny</button>
       </form>
       <div id="status"></div>
@@ -621,7 +619,6 @@ def index() -> str:
       btn.disabled = true;
       statusEl.style.display = 'none';
       const fd = new FormData(form);
-      if (!form.convert_to_ps.checked) fd.set('convert_to_ps', 'false');
       try {{
         const res = await fetch('/api/print', {{ method: 'POST', body: fd }});
         const data = await res.json();

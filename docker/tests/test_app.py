@@ -29,6 +29,11 @@ class EirPrintDockerTests(unittest.TestCase):
         self.assertIn('<input type="hidden" name="domain"', res.text)
         self.assertIn('<input type="hidden" name="queue"', res.text)
         self.assertIn('<input type="hidden" name="server"', res.text)
+        self.assertIn('<input type="hidden" name="convert_to_ps" value="true"', res.text)
+
+        prefilled = self.client.get("/?username=tomasulrich@spsul.cz")
+        self.assertEqual(prefilled.status_code, 200)
+        self.assertIn('value="tomasulrich"', prefilled.text)
 
     def test_print_pdf_converts_to_ps_and_calls_smbclient(self) -> None:
         calls = []
