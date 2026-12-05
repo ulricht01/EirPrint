@@ -10,7 +10,7 @@
   "description": "Web UI and REST API bridge that converts PDFs to PostScript and prints to an on-premise Windows / uniFLOW SMB queue.",
   "features": null,
   "docker_images": {
-    "EirPrint Ptero": "eirprint-ptero:latest",
+    "EirPrint Ptero": "ghcr.io/ulricht01/eirprint-ptero:latest",
     "Python 3.12": "docker.io/library/python:3.12-slim"
   },
   "file_denylist": [],
