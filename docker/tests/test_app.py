@@ -28,7 +28,7 @@ class EirPrintDockerTests(unittest.TestCase):
         self.assertIn(">Heslo<", res.text)
         self.assertIn('<input type="hidden" name="domain"', res.text)
         self.assertIn('<input type="hidden" name="queue"', res.text)
-        self.assertIn('<select id="serverSelect"', res.text)
+        self.assertIn('<input type="hidden" name="server"', res.text)
 
     def test_print_pdf_converts_to_ps_and_calls_smbclient(self) -> None:
         calls = []
@@ -49,7 +49,7 @@ class EirPrintDockerTests(unittest.TestCase):
                 files={"file": ("report.pdf", b"%PDF-1.4\nhello", "application/pdf")},
                 data={
                     "domain": "SPSUL",
-                    "username": "tomasulrich",
+                    "username": "tomasulrich@spsul.cz",
                     "password": "secret",
                     "server": "192.168.210.50",
                     "queue": "Vstupni_tiskarna",

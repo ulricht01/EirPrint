@@ -199,7 +199,9 @@ async def print_document(
 
     clean_server = _safe_smb_component(server, "server")
     clean_queue = _safe_smb_component(queue, "queue")
-    clean_user = username.strip()
+    raw_user = username.strip()
+    # Allow Microsoft/UPN format (e.g. tomasulrich@spsul.cz -> tomasulrich)
+    clean_user = raw_user.split("@", 1)[0].strip() if "@" in raw_user else raw_user
     clean_domain = domain.strip()
     if not clean_user or not password:
         raise HTTPException(status_code=400, detail="Username and password are required.")
@@ -262,10 +264,21 @@ async def print_document(
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
-    server_options = "\n".join(
-        f'<option value="{html.escape(s)}"{" selected" if s == DEFAULT_SERVER else ""}>{html.escape(s)}</option>'
-        for s in SERVERS_LIST
-    )
+    if len(SERVERS_LIST) > 1:
+        server_options = "\n".join(
+            f'<option value="{html.escape(s)}"{" selected" if s == DEFAULT_SERVER else ""}>{html.escape(s)}</option>'
+            for s in SERVERS_LIST
+        )
+        server_field_html = f"""
+        <div>
+          <label class="field-label" for="serverSelect">Tiskový server</label>
+          <select id="serverSelect" name="server" required>
+            {server_options}
+          </select>
+        </div>"""
+    else:
+        server_field_html = f'<input type="hidden" name="server" value="{html.escape(DEFAULT_SERVER)}" />'
+
     if len(QUEUES_LIST) > 1:
         queue_options = "\n".join(
             f'<option value="{html.escape(q)}"{" selected" if q == DEFAULT_QUEUE else ""}>{html.escape(q)}</option>'
@@ -278,10 +291,15 @@ def index() -> str:
             {queue_options}
           </select>
         </div>"""
-        server_row_class = "row"
     else:
         queue_field_html = f'<input type="hidden" name="queue" value="{html.escape(DEFAULT_QUEUE)}" />'
-        server_row_class = ""
+
+    server_row_class = "row" if (len(SERVERS_LIST) > 1 and len(QUEUES_LIST) > 1) else ""
+    server_queue_block = (
+        f'<div class="{server_row_class}">{server_field_html}{queue_field_html}</div>'
+        if (len(SERVERS_LIST) > 1 or len(QUEUES_LIST) > 1)
+        else f"{server_field_html}\n        {queue_field_html}"
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="cs">
@@ -542,15 +560,7 @@ def index() -> str:
         <label class="field-label" for="passwordInput">Heslo</label>
         <input id="passwordInput" type="password" name="password" autocomplete="current-password" required />
 
-        <div class="{server_row_class}">
-          <div>
-            <label class="field-label" for="serverSelect">Tiskový server</label>
-            <select id="serverSelect" name="server" required>
-              {server_options}
-            </select>
-          </div>
-          {queue_field_html}
-        </div>
+        {server_queue_block}
 
         <label class="field-label" for="fileInput">Soubor (PDF nebo PostScript, max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)</label>
         <div class="file-drop" id="fileDrop">
