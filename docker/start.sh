@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PORT="${SERVER_PORT:-${PORT:-8080}}"
-HOST="${SERVER_IP:-0.0.0.0}"
+HOST="0.0.0.0"
 
 if ! python3 -c "import fastapi, uvicorn" >/dev/null 2>&1; then
   echo "Installing Python dependencies..."
