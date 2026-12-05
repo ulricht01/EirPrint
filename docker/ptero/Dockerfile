@@ -12,8 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir fastapi==0.115.6 uvicorn[standard]==0.34.0 python-multipart==0.0.20
 
+COPY ptero/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
 USER container
 ENV USER=container HOME=/home/container
 WORKDIR /home/container
 
-CMD ["/bin/bash", "/home/container/start.sh"]
+ENTRYPOINT ["/bin/bash", "/entrypoint.sh"]
