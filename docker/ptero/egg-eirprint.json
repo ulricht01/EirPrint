@@ -23,8 +23,8 @@
   },
   "scripts": {
     "installation": {
-      "script": "#!/bin/bash\napt-get update && apt-get install -y git smbclient poppler-utils\nmkdir -p /mnt/server\ncd /mnt/server\nif [ -n \"${GIT_REPO}\" ]; then\n  git clone \"${GIT_REPO}\" .\nfi\n",
-      "container": "python:3.12-slim",
+      "script": "#!/bin/bash\nset -e\nif ! command -v git >/dev/null 2>&1; then\n  apt-get update && apt-get install -y --no-install-recommends git ca-certificates\nfi\nmkdir -p /mnt/server\ncd /mnt/server\nif [ -n \"${GIT_REPO}\" ]; then\n  rm -rf ./* ./.[!.]* 2>/dev/null || true\n  git clone --depth 1 \"${GIT_REPO}\" .\nfi\n",
+      "container": "ghcr.io/ulricht01/eirprint-ptero:latest",
       "entrypoint": "bash"
     }
   },
