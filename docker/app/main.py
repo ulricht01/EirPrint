@@ -1,3 +1,4 @@
+import html
 import os
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from fastapi.staticfiles import StaticFiles
 DEFAULT_SERVER = os.getenv("EIRPRINT_SERVER", "192.168.210.50")
 DEFAULT_QUEUE = os.getenv("EIRPRINT_QUEUE", "Vstupni_tiskarna")
 DEFAULT_DOMAIN = os.getenv("EIRPRINT_DOMAIN", "SPSUL")
+SERVERS_LIST = [s.strip() for s in os.getenv("EIRPRINT_SERVERS", DEFAULT_SERVER).split(",") if s.strip()]
+QUEUES_LIST = [q.strip() for q in os.getenv("EIRPRINT_QUEUES", DEFAULT_QUEUE).split(",") if q.strip()]
 DEFAULT_CONVERT_PS = os.getenv("EIRPRINT_CONVERT_PDF_TO_PS", "true").lower() in ("1", "true", "yes")
 API_KEY = os.getenv("EIRPRINT_API_KEY", "").strip()
 
@@ -27,7 +30,7 @@ TRUST_PROXY = os.getenv("EIRPRINT_TRUST_PROXY", "true").lower() in ("1", "true",
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="SPŠUL EirPrint", version="1.1.0")
+app = FastAPI(title="SPŠUL EirPrint", version="1.2.0")
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -48,8 +51,7 @@ class SlidingWindowLimiter:
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= max_hits:
-                retry_after = max(1, int(q[0] + window_sec - now) + 1)
-                return retry_after
+                return max(1, int(q[0] + window_sec - now) + 1)
             q.append(now)
             return 0
 
@@ -260,6 +262,27 @@ async def print_document(
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
+    server_options = "\n".join(
+        f'<option value="{html.escape(s)}"{" selected" if s == DEFAULT_SERVER else ""}>{html.escape(s)}</option>'
+        for s in SERVERS_LIST
+    )
+    if len(QUEUES_LIST) > 1:
+        queue_options = "\n".join(
+            f'<option value="{html.escape(q)}"{" selected" if q == DEFAULT_QUEUE else ""}>{html.escape(q)}</option>'
+            for q in QUEUES_LIST
+        )
+        queue_field_html = f"""
+        <div>
+          <label class="field-label" for="queueSelect">Fronta / Sdílení</label>
+          <select id="queueSelect" name="queue" required>
+            {queue_options}
+          </select>
+        </div>"""
+        server_row_class = "row"
+    else:
+        queue_field_html = f'<input type="hidden" name="queue" value="{html.escape(DEFAULT_QUEUE)}" />'
+        server_row_class = ""
+
     return f"""<!DOCTYPE html>
 <html lang="cs">
 <head>
@@ -272,6 +295,7 @@ def index() -> str:
   <link rel="stylesheet" href="/static/tokens.css" />
   <link rel="stylesheet" href="/static/base.css" />
   <style>
+    *, *::before, *::after {{ box-sizing: border-box; }}
     .topbar {{
       border-bottom: 1px solid var(--color-line);
       background: var(--color-surface);
@@ -313,12 +337,13 @@ def index() -> str:
       font-size: 13px;
       font-weight: 500;
       cursor: pointer;
+      flex-shrink: 0;
     }}
     .theme-btn:hover {{
       border-color: var(--color-accent);
     }}
     .card {{
-      max-width: 600px;
+      max-width: 560px;
       margin: 0 auto;
       background: var(--color-surface);
       border: 1px solid var(--color-line);
@@ -347,9 +372,8 @@ def index() -> str:
     }}
     input[type=text],
     input[type=password],
-    input[type=file] {{
+    select {{
       width: 100%;
-      box-sizing: border-box;
       padding: 10px 12px;
       background: var(--color-canvas);
       color: var(--color-ink);
@@ -359,7 +383,7 @@ def index() -> str:
     }}
     input[type=text]:focus,
     input[type=password]:focus,
-    input[type=file]:focus {{
+    select:focus {{
       border-color: var(--color-accent);
       outline: none;
     }}
@@ -370,6 +394,61 @@ def index() -> str:
     }}
     @media (max-width: 520px) {{
       .row {{ grid-template-columns: 1fr; }}
+    }}
+    .file-drop {{
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--color-canvas);
+      border: 1.5px dashed var(--color-line);
+      border-radius: 10px;
+      cursor: pointer;
+      transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
+    }}
+    .file-drop:hover,
+    .file-drop.dragover {{
+      border-color: var(--color-accent);
+      background: var(--color-accent-tint);
+    }}
+    .file-drop input[type=file] {{
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      cursor: pointer;
+      width: 100%;
+      height: 100%;
+    }}
+    .file-info {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }}
+    .file-name {{
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--color-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .file-hint {{
+      font-size: 12px;
+      color: var(--color-muted);
+    }}
+    .file-btn {{
+      flex-shrink: 0;
+      padding: 7px 12px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      background: var(--color-neutral-tint);
+      color: var(--color-ink);
+      border: 1px solid var(--color-line);
+      pointer-events: none;
     }}
     .check {{
       display: flex;
@@ -453,33 +532,36 @@ def index() -> str:
     <div class="card">
       <div class="card-header">
         <h1>Odeslat dokument k tisku</h1>
-        <p>Přihlaste se svým školním doménovým účtem ({DEFAULT_DOMAIN}). Dokument se zařadí do vaší fronty uniFLOW.</p>
+        <p>Přihlaste se svým školním účtem. Dokument se zařadí do vaší fronty uniFLOW.</p>
       </div>
       <form id="printForm">
-        <div class="row">
+        <input type="hidden" name="domain" value="{html.escape(DEFAULT_DOMAIN)}" />
+        <label class="field-label" for="usernameInput">Uživatelské jméno</label>
+        <input id="usernameInput" type="text" name="username" placeholder="jmenoprijmeni" autocomplete="username" required />
+
+        <label class="field-label" for="passwordInput">Heslo</label>
+        <input id="passwordInput" type="password" name="password" autocomplete="current-password" required />
+
+        <div class="{server_row_class}">
           <div>
-            <label class="field-label">Doména</label>
-            <input type="text" name="domain" value="{DEFAULT_DOMAIN}" />
+            <label class="field-label" for="serverSelect">Tiskový server</label>
+            <select id="serverSelect" name="server" required>
+              {server_options}
+            </select>
           </div>
-          <div>
-            <label class="field-label">Uživatelské jméno</label>
-            <input type="text" name="username" placeholder="tomasulrich" autocomplete="username" required />
-          </div>
+          {queue_field_html}
         </div>
-        <label class="field-label">Doménové heslo</label>
-        <input type="password" name="password" autocomplete="current-password" required />
-        <div class="row">
-          <div>
-            <label class="field-label">Tiskový server</label>
-            <input type="text" name="server" value="{DEFAULT_SERVER}" required />
+
+        <label class="field-label" for="fileInput">Soubor (PDF nebo PostScript, max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)</label>
+        <div class="file-drop" id="fileDrop">
+          <input id="fileInput" type="file" name="file" accept=".pdf,.ps,application/pdf,application/postscript" required />
+          <div class="file-info">
+            <span class="file-name" id="fileName">Vyberte nebo přetáhněte PDF soubor…</span>
+            <span class="file-hint" id="fileHint">Podporováno: .pdf, .ps</span>
           </div>
-          <div>
-            <label class="field-label">Fronta / Sdílení</label>
-            <input type="text" name="queue" value="{DEFAULT_QUEUE}" required />
-          </div>
+          <span class="file-btn">Vybrat soubor</span>
         </div>
-        <label class="field-label">Soubor (PDF nebo PostScript, max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)</label>
-        <input type="file" name="file" accept=".pdf,.ps,application/pdf,application/postscript" required />
+
         <label class="check">
           <input type="checkbox" name="convert_to_ps" value="true" checked />
           Převést PDF na PostScript (doporučeno pro uniFLOW)
@@ -502,6 +584,24 @@ def index() -> str:
       localStorage.setItem('spsul-theme', isDark ? 'dark' : 'light');
       syncLabel();
     }});
+
+    const fileInput = document.getElementById('fileInput');
+    const fileDrop = document.getElementById('fileDrop');
+    const fileName = document.getElementById('fileName');
+    const fileHint = document.getElementById('fileHint');
+    const updateFileLabel = () => {{
+      if (fileInput.files && fileInput.files.length > 0) {{
+        const f = fileInput.files[0];
+        fileName.textContent = f.name;
+        fileHint.textContent = `${{(f.size / 1024).toFixed(1)}} KB`;
+      }} else {{
+        fileName.textContent = 'Vyberte nebo přetáhněte PDF soubor…';
+        fileHint.textContent = 'Podporováno: .pdf, .ps';
+      }}
+    }};
+    fileInput.addEventListener('change', updateFileLabel);
+    ['dragenter', 'dragover'].forEach(ev => fileDrop.addEventListener(ev, () => fileDrop.classList.add('dragover')));
+    ['dragleave', 'drop'].forEach(ev => fileDrop.addEventListener(ev, () => fileDrop.classList.remove('dragover')));
 
     const form = document.getElementById('printForm');
     const statusEl = document.getElementById('status');

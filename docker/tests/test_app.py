@@ -24,6 +24,11 @@ class EirPrintDockerTests(unittest.TestCase):
         self.assertIn("EirPrint", res.text)
         self.assertIn("/static/tokens.css", res.text)
         self.assertIn("/static/spsul-logo.webp", res.text)
+        self.assertIn('placeholder="jmenoprijmeni"', res.text)
+        self.assertIn(">Heslo<", res.text)
+        self.assertIn('<input type="hidden" name="domain"', res.text)
+        self.assertIn('<input type="hidden" name="queue"', res.text)
+        self.assertIn('<select id="serverSelect"', res.text)
 
     def test_print_pdf_converts_to_ps_and_calls_smbclient(self) -> None:
         calls = []
